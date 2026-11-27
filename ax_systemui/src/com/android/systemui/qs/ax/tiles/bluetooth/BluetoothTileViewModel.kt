@@ -1,5 +1,5 @@
 /*
- * Copyright 2025-2026 AxionOS
+ * Copyright (C) 2025-2026 AxionOS
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,14 +14,21 @@
  * limitations under the License.
  */
 
-package com.android.server.axdragonite.model
+package com.android.systemui.qs.ax.tiles.bluetooth
 
-enum class ClusterTopologyType {
-    SINGLE_CLUSTER,
-    PRESET_DUAL_4_4,
-    PRESET_DUAL_6_2,
-    PRESET_TRI_4_3_1,
-    PRESET_TRI_3_4_1,
-    PRESET_QUAD_2_3_2_1,
-    GENERIC_MULTI_CLUSTER,
+import androidx.compose.runtime.staticCompositionLocalOf
+import com.android.systemui.dagger.SysUISingleton
+import javax.inject.Inject
+import kotlinx.coroutines.flow.StateFlow
+
+val LocalBluetoothTileViewModel = staticCompositionLocalOf<BluetoothTileViewModel?> { null }
+
+@SysUISingleton
+class BluetoothTileViewModel
+@Inject
+constructor(
+    private val interactor: BluetoothTileInteractor,
+) {
+    val snapshot: StateFlow<AxBluetoothTileSnapshot>
+        get() = interactor.snapshot
 }

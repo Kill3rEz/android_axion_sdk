@@ -16,7 +16,6 @@
 
 package com.android.server.axdragonite
 
-import android.content.Context
 import android.os.Bundle
 import android.os.FileUtils
 import android.os.Handler
@@ -34,7 +33,8 @@ import android.os.Trace
 import android.util.Slog
 import com.android.internal.dragonite.AxDragoniteConstants
 import com.android.internal.os.BackgroundThread
-import com.android.server.UiThread
+import com.android.server.axdragonite.AxCmdTable.Command
+import com.android.server.axdragonite.AxCmdTable.Type
 import com.android.server.am.ProcessList
 import java.io.File
 import java.io.FileDescriptor
@@ -45,7 +45,6 @@ import java.util.HashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import kotlin.math.max
 
 private typealias SceneHandler =
     (
@@ -56,13 +55,12 @@ private typealias SceneHandler =
         params: String?,
     ) -> Unit
 
-class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
+class AxDragoniteImpl : IAxDragonite {
     companion object {
         const val TAG = "AxDragonite"
 
         private const val SF_SERVICE = "SurfaceFlinger"
         private const val ISURFACE_COMPOSER = "android.ui.ISurfaceComposer"
-        private const val PARAMS1_KEY = AxSceneTable.KEY_PARAMS1
         private const val PROC_DIR = "/proc"
         private const val MAX_PID_QUERY = 1024
         private const val HANDLE_MESSAGE_OFFSET = 100
@@ -79,9 +77,6 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         private const val RESTORE_SCHED_POLICY = 0
         private const val RESTORE_SCHED_PRIORITY = 0
         private const val RESTORE_THREAD_PRIORITY = -10
-        private const val FREEZE_ADJ_MIN = 250
-        private const val FREEZE_ADJ_EXCLUDED = ProcessList.CACHED_APP_MIN_ADJ
-        private const val FREEZE_ADJ_MAX = ProcessList.UNKNOWN_ADJ
         private const val INVALID_TID = -1
         private const val THREAD_RENDER = "RenderThread"
         private const val THREAD_HWUI_PREFIX = "hwui"
@@ -112,32 +107,35 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         private val CPUSET_DEX2OAT_CPUS = cpusetPath(AxCmdTable.GROUP_DEX2OAT, AxCmdTable.FILE_CPUS)
         private val CPUSET_BACKGROUND_CPUS =
             cpusetPath(AxCmdTable.GROUP_BACKGROUND, AxCmdTable.FILE_CPUS)
+        private val CPUSET_RESTRICTED_CPUS =
+            cpusetPath(AxCmdTable.GROUP_RESTRICTED, AxCmdTable.FILE_CPUS)
         private const val PROP_DEX2OAT_THREADS = "dalvik.vm.dex2oat-threads"
 
         private const val SF_AFFINITY_BINDER_CODE = 2007
         private const val DEBUG_PROP = "persist.dragonite.debug"
         private const val GRACE_PERIOD_MS = 5000L
+        private const val BOOT_RESTRICTED_CPUS_DELAY_MS = 5000L
         private const val COLD_START_TIMEOUT_MS = 10000L
         private const val BINDER_DUMP_TIMEOUT_SEC = 2L
     }
 
     private val debug get() = SystemProperties.getBoolean(DEBUG_PROP, false)
     private val processPidCache = ConcurrentHashMap<String, Int>()
-    private var currentActiveHandle = AxDragoniteConstants.INVALID_HANDLE
-    var mBackgroundLoadLimit = BACKGROUND_LIMIT_ENABLED
-    var mLimitBoostDisabled = true
+    @Volatile private var currentActiveHandle = AxDragoniteConstants.INVALID_HANDLE
+    @Volatile private var mBackgroundLoadLimit = BACKGROUND_LIMIT_ENABLED
+    @Volatile var mLimitBoostDisabled = true
 
     private lateinit var mDragoniteThread: HandlerThread
     private lateinit var mManagerThread: HandlerThread
     lateinit var mManagerHandler: Handler
     lateinit var mDragoniteHandler: DragoniteHandler
-    private var mProcessList: ProcessList? = null
+    @Volatile private var mProcessList: ProcessList? = null
 
-    var mKswapdPids: IntArray? = null
+    private var mKswapdPids: IntArray? = null
     private var mKswapdAffinityBoost: IntArray? = null
     private var mDefaultKswapdAffinity: IntArray? = null
 
-    val mDragoniteExt: AxDragoniteExt = AxDragoniteExt()
+    val mDragoniteExt: AxDragoniteExt = AxDragoniteExt(this)
     val mPlatformConfig: AxPlatformConfig = AxPlatformConfig()
     private val mSessionRecords: SessionRecords = SessionRecords(this)
     private val mSceneReleaseRunnable: SceneReleaseRunnable = SceneReleaseRunnable(this)
@@ -145,22 +143,20 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
 
     private var sfBinder: IBinder? = null
 
-    private val mCommandsMap = HashMap<Int, AxCommandExec>()
+    private val mCommandsMap = HashMap<Command, AxCommandExec>()
     private var mGameModeEnabled = false
     private var mGameModeHandle = AxDragoniteConstants.INVALID_HANDLE
 
     init {
         logDebug(TAG, "create AxDragonite")
-        logDebug(TAG, AxCmdTable.getCommands().toString())
         mKswapdAffinityBoost =
-            AxPlatformConfig.parseAffinityCores(mPlatformConfig.getSwapAffinityBoost())
+            AxCpuSets.resolveCores(mPlatformConfig.get(AxPlatformConfig.KEY_SWAP_AFFINITY_BOOST))
         mDefaultKswapdAffinity = AxCpuSets.resolveCores(AxCpuSets.CPUSET_ALL)
         loadCommands()
         initHandlerThreads()
     }
 
-    fun onSystemReady(context: Context? = null, processList: ProcessList? = null) {
-        if (processList != null) mProcessList = processList
+    fun onSystemReady() {
         Process.setThreadScheduler(
             mDragoniteThread.threadId,
             AxDragoniteConstants.BOOST_SCHED_POLICY,
@@ -175,6 +171,15 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         BackgroundThread.getHandler().removeCallbacks(mSceneReleaseRunnable)
         BackgroundThread.getHandler().post(mSceneReleaseRunnable)
         initKswapdPids()
+    }
+
+    fun onBootCompleted() {
+        mManagerHandler.postDelayed(
+            {
+                writeCpusetCpus(CPUSET_RESTRICTED_CPUS, AxPlatformConfig.KEY_RESTRICTED)
+            },
+            BOOT_RESTRICTED_CPUS_DELAY_MS,
+        )
     }
 
     private fun initHandlerThreads() {
@@ -194,81 +199,30 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         }
     }
 
-    private fun registerCommands(ids: List<Int>, handler: SceneHandler) {
-        for (id in ids) {
-            mCommandsMap[id] = AxCommandExec(handler)
+    private fun registerCommands(commands: List<Command>, handler: SceneHandler) {
+        for (command in commands) {
+            mCommandsMap[command] = AxCommandExec(handler)
         }
     }
 
     private fun loadCommands() {
-        val cpusetGroups =
-            listOf(
-                AxCmdTable.CMD_CPUSET_TA_PROCS to AxCmdTable.CMD_CPUSET_TA_CPUS,
-                AxCmdTable.CMD_CPUSET_FG_PROCS to AxCmdTable.CMD_CPUSET_FG_CPUS,
-                AxCmdTable.CMD_CPUSET_BG_PROCS to AxCmdTable.CMD_CPUSET_BG_CPUS,
-                AxCmdTable.CMD_CPUSET_SBG_PROCS to AxCmdTable.CMD_CPUSET_SBG_CPUS,
-                AxCmdTable.CMD_CPUSET_RESTRICTED_PROCS to AxCmdTable.CMD_CPUSET_RESTRICTED_CPUS,
-                AxCmdTable.CMD_CPUSET_DEX2OAT_PROCS to AxCmdTable.CMD_CPUSET_DEX2OAT_CPUS,
-                AxCmdTable.CMD_CPUSET_CAMERA_DAEMON_PROCS to AxCmdTable.CMD_CPUSET_CAMERA_DAEMON_CPUS,
-            )
-        registerCommands(cpusetGroups.map { it.first }, ::adjustCpusetProcs)
-        registerCommands(cpusetGroups.map { it.second }, ::adjustCpusetCpus)
-        registerCommands(
-            listOf(
-                AxCmdTable.CMD_CPUSET_TA_TASKS,
-                AxCmdTable.CMD_CPUSET_FG_TASKS,
-                AxCmdTable.CMD_CPUSET_BG_TASKS,
-                AxCmdTable.CMD_CPUSET_SBG_TASKS,
-                AxCmdTable.CMD_CPUSET_RESTRICTED_TASKS,
-                AxCmdTable.CMD_CPUSET_DEX2OAT_TASKS,
-                AxCmdTable.CMD_CPUSET_CAMERA_DAEMON_TASKS,
-            ),
-            ::adjustCpusetTasks,
-        )
-        registerCommands(
-            listOf(
-                AxCmdTable.CMD_CPUCTL_ROOT_PROCS,
-                AxCmdTable.CMD_CPUCTL_SYS_PROCS,
-                AxCmdTable.CMD_CPUCTL_SBG_PROCS,
-                AxCmdTable.CMD_CPUCTL_TA_PROCS,
-                AxCmdTable.CMD_CPUCTL_DEX_PROCS,
-                AxCmdTable.CMD_CPUCTL_FG_PROCS,
-                AxCmdTable.CMD_CPUCTL_RT_PROCS,
-                AxCmdTable.CMD_CPUCTL_BG_PROCS,
-                AxCmdTable.CMD_CPUCTL_RESTRICTED_PROCS,
-            ),
-            ::adjustCpuctlProcs,
-        )
-        registerCommands(
-            listOf(
-                AxCmdTable.CMD_CPUCTL_SYS_CPU_SHARES,
-                AxCmdTable.CMD_CPUCTL_SBG_CPU_SHARES,
-                AxCmdTable.CMD_CPUCTL_TA_CPU_SHARES,
-                AxCmdTable.CMD_CPUCTL_DEX_CPU_SHARES,
-                AxCmdTable.CMD_CPUCTL_FG_CPU_SHARES,
-                AxCmdTable.CMD_CPUCTL_RT_CPU_SHARES,
-                AxCmdTable.CMD_CPUCTL_BG_CPU_SHARES,
-                AxCmdTable.CMD_CPUCTL_RESTRICTED_CPU_SHARES,
-                AxCmdTable.CMD_CPUCTL_AXFG_CPU_SHARES,
-                AxCmdTable.CMD_CPUCTL_FW_CPU_SHARES,
-            ),
-            ::adjustCpuctlShares,
-        )
-        registerCommands(
-            (AxCmdTable.CMD_CPUCTL_SYS_UCLAMP_MIN..AxCmdTable.CMD_CPUCTL_RESTRICTED_UCLAMP_MAX)
-                .toList(),
-            ::adjustCpuctlUclamp,
-        )
-        registerCommands(listOf(AxCmdTable.CMD_THREAD_AFFINITY), ::threadAffinity)
-        registerCommands(listOf(AxCmdTable.CMD_PROCESS_AFFINITY), ::processAffinity)
-        registerCommands(listOf(AxCmdTable.CMD_AX_NAMED_THREAD_AFFINITY), ::setAxNameThreadAffinity)
-        registerCommands(listOf(AxCmdTable.CMD_SF_CONTROL_AFFINITY), ::sfBindCoreControll)
-        registerCommands(listOf(AxCmdTable.CMD_BACKGROUND_FREEZE), ::backgroundProcessFreeze)
-        registerCommands(listOf(AxCmdTable.CMD_KSWAPD_CONTROLL_AFFINITY), ::kswapdBindCoreControll)
-        registerCommands(listOf(AxCmdTable.CMD_ANIMATION_BOOST), ::animationBoost)
-        registerCommands(listOf(AxCmdTable.CMD_BACKGROUND_LOAD_LIMIT), ::backgroundLoadLimit)
-        registerCommands(listOf(AxCmdTable.CMD_PLATFORM_CONTROL), ::platformResourceControl)
-        registerCommands(listOf(AxCmdTable.CMD_THREAD_BOOST), ::threadBoost)
+        registerCommands(AxCmdTable.cmdOf(Type.CPUSET_PROCS), ::adjustCpusetProcs)
+        registerCommands(AxCmdTable.cmdOf(Type.CPUSET_CPUS), ::adjustCpusetCpus)
+        registerCommands(AxCmdTable.cmdOf(Type.CPUSET_TASKS), ::adjustCpusetTasks)
+        registerCommands(AxCmdTable.cmdOf(Type.CPUCTL_PROCS), ::adjustCpuctlProcs)
+        registerCommands(AxCmdTable.cmdOf(Type.CPUCTL_SHARES), ::adjustCpuctlShares)
+        registerCommands(AxCmdTable.cmdOf(Type.CPUCTL_UCLAMP_MIN), ::adjustCpuctlUclamp)
+        registerCommands(AxCmdTable.cmdOf(Type.CPUCTL_UCLAMP_MAX), ::adjustCpuctlUclamp)
+        registerCommands(listOf(Command.CMD_THREAD_AFFINITY), ::threadAffinity)
+        registerCommands(listOf(Command.CMD_PROCESS_AFFINITY), ::processAffinity)
+        registerCommands(listOf(Command.CMD_AX_NAMED_THREAD_AFFINITY), ::setAxNameThreadAffinity)
+        registerCommands(listOf(Command.CMD_SF_CONTROL_AFFINITY), ::sfBindCoreControl)
+        registerCommands(listOf(Command.CMD_BACKGROUND_FREEZE), ::backgroundProcessFreeze)
+        registerCommands(listOf(Command.CMD_KSWAPD_CONTROLL_AFFINITY), ::kswapdBindCoreControl)
+        registerCommands(listOf(Command.CMD_ANIMATION_BOOST), ::animationBoost)
+        registerCommands(listOf(Command.CMD_BACKGROUND_LOAD_LIMIT), ::backgroundLoadLimit)
+        registerCommands(listOf(Command.CMD_PLATFORM_CONTROL), ::platformResourceControl)
+        registerCommands(listOf(Command.CMD_THREAD_BOOST), ::threadBoost)
     }
 
     fun logDebug(tag: String, msg: String) {
@@ -288,35 +242,33 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
             ?: bundle?.getString(AxDragoniteConstants.KEY_PACKAGE)
 
     fun dispatchSceneCommands(sceneId: Int, bundle: Bundle?) {
+        val pid = bundlePid(bundle)
+        val pkg = bundlePackage(bundle)
+        val params = bundle?.getString(AxDragoniteConstants.KEY_PARAMS)
         if (bundle != null) {
-            val pkgName =
-                bundle.getString(AxDragoniteConstants.KEY_PACKAGE_NAME)
-                    ?: bundle.getString(AxDragoniteConstants.KEY_PACKAGE)
             Slog.d(
                 TAG,
-                "sceneId = $sceneId, pid = ${bundle.getInt(AxDragoniteConstants.KEY_PID)}, " +
-                    "packageName = $pkgName, " +
+                "sceneId = $sceneId, pid = $pid, packageName = $pkg, " +
                     "duration = ${bundle.getInt(AxDragoniteConstants.KEY_DURATION)}, " +
-                    "params = ${bundle.getString(AxDragoniteConstants.KEY_PARAMS)}",
+                    "params = $params",
             )
         }
         val scenario = AxSceneTable.getScenario(sceneId) ?: return
         val handle =
             bundle?.getInt(AxDragoniteConstants.KEY_HANDLE) ?: AxDragoniteConstants.INVALID_HANDLE
-        val pid = bundlePid(bundle)
-        val pkg = bundlePackage(bundle)
-        val params = bundle?.getString(AxDragoniteConstants.KEY_PARAMS)
         for (scenarioCmd in scenario.commandList) {
             try {
-                val command = scenarioCmd.command ?: continue
-                mCommandsMap[command.id]?.execute(handle, pid, pkg, scenarioCmd, params) ?: continue
+                mCommandsMap[scenarioCmd.command]?.execute(handle, pid, pkg, scenarioCmd, params)
             } catch (e: Exception) {
                 Slog.e(TAG, "dispatchSceneCommands failed for scene=$sceneId", e)
             }
         }
     }
 
-    internal fun isSessionDead(session: ActiveSession): Boolean {
+    internal fun isSessionDead(
+        session: ActiveSession,
+        resolveMissingPid: Boolean = true,
+    ): Boolean {
         val sessionBundle = session.getBundle()
         val pkg = bundlePackage(sessionBundle)
         val pid = bundlePid(sessionBundle)
@@ -338,10 +290,12 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
             val cmdline = AxPlatformConfig.getProcessCmdLine(pid)
             return cmdline.isEmpty() || !cmdline.startsWith(pkg)
         } else {
-            val currentPid = getPidByProcessName(pkg)
-            if (currentPid > 0) {
-                sessionBundle?.putInt(AxDragoniteConstants.KEY_PID, currentPid)
-                return false
+            if (resolveMissingPid) {
+                val currentPid = getPidByProcessName(pkg)
+                if (currentPid > 0) {
+                    session.setResolvedPid(currentPid)
+                    return false
+                }
             }
             val timeout = if (duration > 0) (duration + GRACE_PERIOD_MS) else COLD_START_TIMEOUT_MS
             return ageMs > timeout
@@ -365,20 +319,6 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         return cleanedCount
     }
 
-    fun isProcessDied(pkg: String?, pid: Int): Boolean {
-        if (pkg.isNullOrEmpty()) {
-            if (pid <= 0) return false
-            val cmdline = AxPlatformConfig.getProcessCmdLine(pid)
-            return cmdline.isEmpty()
-        }
-        if (pid > 0) {
-            val cmdline = AxPlatformConfig.getProcessCmdLine(pid)
-            return cmdline.isEmpty() || !cmdline.startsWith(pkg)
-        }
-        val currentPid = getPidByProcessName(pkg)
-        return currentPid <= 0
-    }
-
     private fun backgroundLoadLimit(
         handle: Int,
         adjustPid: Int,
@@ -387,7 +327,7 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         params: String?,
     ) {
         logDebug(TAG, "backgroundLoadLimit")
-        mBackgroundLoadLimit = cmd.getParameter(PARAMS1_KEY)?.toIntOrNull() ?: 1
+        mBackgroundLoadLimit = cmd.params1?.toIntOrNull() ?: 1
     }
 
     private fun platformResourceControl(
@@ -397,9 +337,16 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        if (debug) logDebug(TAG, "platformResourceControl")
-        val resource = PlatformResource(this, cmd.getParameter(PARAMS1_KEY))
-        PlatformResourceBoostSession(this, handle, cmd, resource, PlatformHandler(this, resource))
+        logDebug(TAG, "platformResourceControl")
+        val resource = PlatformResource(this, cmd.params1)
+        AxSceneBoostSession(
+                this,
+                AxSceneBoostSession.TYPE_PLATFORM,
+                handle,
+                cmd,
+                resource,
+                resource.release,
+            )
             .execute()
     }
 
@@ -410,11 +357,9 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         }
         val action = if (frozen) TRACE_STATE_FROZEN else TRACE_STATE_THAWED
         logDebug(TAG, "$action processes start")
-        traceBegin("$action$TRACE_PROCESSES_SUFFIX")
-        for (info in processes) {
-            setProcessFrozen(info.pid, info.uid, frozen)
+        trace("$action$TRACE_PROCESSES_SUFFIX") {
+            for (info in processes) setProcessFrozen(info.pid, info.uid, frozen)
         }
-        traceEnd()
         logDebug(TAG, "$action processes end")
     }
 
@@ -429,25 +374,23 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
             TAG,
             "processAffinity: pid=$adjustPid pkg=$packageName params=$params",
         )
-        traceBegin("processAffinity")
-        val pid = cmd.getProcess()?.let(::getPidByProcessName) ?: adjustPid
-        val renderTid = getRenderThreadTidByPid(pid)
-        val bindcores = AxCpuSets.resolveCores(cmd.getParameter(PARAMS1_KEY))
-        val cores = bindcores?.contentToString()
-        logDebug(TAG, "processAffinity: pid = $pid, renderTid = $renderTid, cores = $cores")
-        ProcessAffinityBoostSession(
-                this,
-                handle,
-                cmd,
-                ProcessAffinity(this, pid, renderTid, bindcores),
-                ProcessAffinity(this, pid, renderTid, null),
-            )
-            .execute()
-        traceEnd()
-    }
-
-    private fun dispatchScene(sceneId: Int, bundle: Bundle?) {
-        mManagerHandler.post(SceneBoostRunnable(this, sceneId, bundle))
+        trace("processAffinity") {
+            val pid = targetPid(cmd, adjustPid, packageName)
+            if (pid <= 0) return
+            val renderTid = getRenderThreadTidByPid(pid)
+            val bindcores = AxCpuSets.resolveCores(cmd.params1)
+            val cores = bindcores?.contentToString()
+            logDebug(TAG, "processAffinity: pid = $pid, renderTid = $renderTid, cores = $cores")
+            AxSceneBoostSession(
+                    this,
+                    AxSceneBoostSession.TYPE_PROCESS_AFFINITY,
+                    handle,
+                    cmd,
+                    ProcessAffinity(this, pid, renderTid, bindcores),
+                    ProcessAffinity(this, pid, renderTid, null),
+                )
+                .execute()
+        }
     }
 
     private fun setAxNameThreadAffinity(
@@ -457,21 +400,15 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        var resumedPid = AxSceneTable.getResumedAppPid(params, cmd)
-        var resumedPkg = AxSceneTable.getResumedPackageName(params, cmd)
-        if (resumedPid <= 0) {
-            resumedPid = if (adjustPid > 0) adjustPid else (mProcessList?.axGetTopAppPid() ?: -1)
-        }
-        if (resumedPkg == AxSceneTable.UNKNOWN_PACKAGE) {
-            resumedPkg = packageName ?: (mProcessList?.axGetTopAppPackageName() ?: AxSceneTable.UNKNOWN_PACKAGE)
-        }
-        logDebug(TAG, "setAxNameThreadAffinity: pid = $resumedPid, pkg = $resumedPkg")
-        AxNameThreadAffinitySession(
+        val pid = if (adjustPid > 0) adjustPid else (mProcessList?.axGetTopAppPid() ?: -1)
+        logDebug(TAG, "setAxNameThreadAffinity: pid = $pid")
+        AxSceneBoostSession(
                 this,
+                AxSceneBoostSession.TYPE_NAMED_THREAD_AFFINITY,
                 handle,
                 cmd,
-                AxNameThreadAffinity(resumedPid, resumedPkg, true),
-                AxNameThreadAffinity(resumedPid, resumedPkg, false),
+                Runnable { AxNamedThreadAffinityFeature.applyNamedAffinityForPid(pid) },
+                Runnable { AxNamedThreadAffinityFeature.resetAffinity() },
             )
             .execute()
     }
@@ -499,7 +436,7 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         return binder
     }
 
-    fun sfBindControllInternal(enabled: Boolean) {
+    fun sfBindControlInternal(enabled: Boolean) {
         val binder = getSfBinder() ?: return
         val configuredAffinity = mPlatformConfig.get(AxPlatformConfig.KEY_SURFACE_AFFINITY)
         val bindEnable = if (enabled) BIND_ENABLED else BIND_DISABLED
@@ -524,15 +461,22 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         }
     }
 
-    private fun sfBindCoreControll(
+    private fun sfBindCoreControl(
         handle: Int,
         callerPid: Int,
         packageName: String?,
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        logDebug(TAG, "sfBindCoreControll")
-        SfBoostSession(this, handle, cmd, SfBindControl(this, true), SfBindControl(this, false))
+        logDebug(TAG, "sfBindCoreControl")
+        AxSceneBoostSession(
+                this,
+                AxSceneBoostSession.TYPE_SF,
+                handle,
+                cmd,
+                Runnable { sfBindControlInternal(true) },
+                Runnable { sfBindControlInternal(false) },
+            )
             .execute()
     }
 
@@ -546,31 +490,28 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
                         return null
                     }
             return pl.axGetFrozenProcesses(
-                FREEZE_ADJ_MIN,
-                FREEZE_ADJ_EXCLUDED,
-                FREEZE_ADJ_MAX,
-                AxCmdTable.CMD_BACKGROUND_FREEZE,
+                ProcessList.PERCEPTIBLE_LOW_APP_ADJ,
+                ProcessList.HOME_APP_ADJ,
+                ProcessList.CACHED_APP_MIN_ADJ,
+                ProcessList.PREVIOUS_APP_ADJ,
             )
         }
 
-    private fun collectPidsByComm(comm: String): IntArray {
-        val pids: IntArray? = Process.getPids(PROC_DIR, IntArray(MAX_PID_QUERY))
-        if (pids == null) return IntArray(0)
-        val list = ArrayList<Int>()
-        for (pidValue in pids) {
-            if (pidValue <= 0) break
-            if (AxPlatformConfig.getProcessComm(pidValue).startsWith(comm)) {
-                list.add(pidValue)
-            }
-        }
-        return list.toIntArray()
-    }
+    private fun listPids(dir: String, max: Int): List<Int> =
+        Process.getPids(dir, IntArray(max))?.takeWhile { it > 0 } ?: emptyList()
+
+    private fun processPids(): List<Int> = listPids(PROC_DIR, MAX_PID_QUERY)
+
+    private fun threadTids(pid: Int): List<Int> =
+        listPids("$PROC_DIR${AxCmdTable.PATH_SEP}$pid$TASK_DIR_SUFFIX", MAX_TASK_QUERY)
+
+    private fun collectPidsByComm(comm: String): IntArray =
+        processPids().filter { AxPlatformConfig.getProcessComm(it).startsWith(comm) }.toIntArray()
 
     private fun getKswapdPids(): IntArray = collectPidsByComm(KSWAPD_COMM)
 
     private fun userParamOrReturn(params: String?, cmd: AxSceneTable.ScenarioCommand): String? {
-        val id = cmd.command?.id ?: return null
-        return AxPlatformConfig.paramsFromUser(params, id)
+        return AxPlatformConfig.paramsFromUser(params, cmd.command)
             ?: run {
                 logDebug(TAG, "need params, return!")
                 null
@@ -584,30 +525,21 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        traceBegin("threadAffinity")
-        val paramsFromUser =
-            userParamOrReturn(params, cmd)
-                ?: run {
-                    traceEnd()
-                    return
-                }
-        val tid =
-            paramsFromUser.split(AxCommandExec.COMMA)[0].toIntOrNull()
-                ?: run {
-                    traceEnd()
-                    return
-                }
-        val array = AxCpuSets.resolveCores(cmd.getParameter(PARAMS1_KEY))
-        logDebug(TAG, "threadAffinity: tid = $tid, bindcores = ${array?.contentToString()}")
-        ThreadAffinityBoostSession(
-                this,
-                handle,
-                cmd,
-                ThreadAffinity(this, tid, array),
-                ThreadAffinity(this, tid, null),
-            )
-            .execute()
-        traceEnd()
+        trace("threadAffinity") {
+            val paramsFromUser = userParamOrReturn(params, cmd) ?: return
+            val tid = paramsFromUser.split(AxCommandExec.COMMA)[0].toIntOrNull() ?: return
+            val array = AxCpuSets.resolveCores(cmd.params1)
+            logDebug(TAG, "threadAffinity: tid = $tid, bindcores = ${array?.contentToString()}")
+            AxSceneBoostSession(
+                    this,
+                    AxSceneBoostSession.TYPE_THREAD_AFFINITY,
+                    handle,
+                    cmd,
+                    ThreadAffinity(this, tid, array),
+                    ThreadAffinity(this, tid, null),
+                )
+                .execute()
+        }
     }
 
     private fun threadBoost(
@@ -617,25 +549,70 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        traceBegin("threadBoost")
-        val paramsFromUser =
-            userParamOrReturn(params, cmd)
-                ?: run {
-                    traceEnd()
-                    return
-                }
-        val tids =
-            paramsFromUser.split(AxCommandExec.COMMA).mapNotNull { it.toIntOrNull() }.toIntArray()
-        val isRestoreDisabled = RESTORE_DISABLED_FLAG.equals(cmd.restoreTag, ignoreCase = true)
-        val restoreAction =
-            if (!isRestoreDisabled) ThreadBoost(this, tids, BOOST_MODE_OFF) else null
-        ThreadBoostSession(this, handle, cmd, ThreadBoost(this, tids, BOOST_MODE_ON), restoreAction)
-            .execute()
-        traceEnd()
+        trace("threadBoost") {
+            val paramsFromUser = userParamOrReturn(params, cmd) ?: return
+            val tids =
+                paramsFromUser
+                    .split(AxCommandExec.COMMA)
+                    .mapNotNull { it.toIntOrNull() }
+                    .toIntArray()
+            val isRestoreDisabled = RESTORE_DISABLED_FLAG.equals(cmd.restoreTag, ignoreCase = true)
+            val restoreAction =
+                if (!isRestoreDisabled) Runnable { threadBoostAll(tids, BOOST_MODE_OFF) } else null
+            AxSceneBoostSession(
+                    this,
+                    AxSceneBoostSession.TYPE_THREAD_BOOST,
+                    handle,
+                    cmd,
+                    Runnable { threadBoostAll(tids, BOOST_MODE_ON) },
+                    restoreAction,
+                )
+                .execute()
+        }
     }
 
-    private fun nodeCommandPath(cmd: AxSceneTable.ScenarioCommand): File? =
-        (cmd.command as? AxCmdTable.NodeCommand)?.pathFile
+    private fun writeNodeValue(
+        handle: Int,
+        cmd: AxSceneTable.ScenarioCommand,
+        sessionType: Int,
+        defaultRestore: (Command) -> String,
+        resolve: (String) -> String = { it },
+    ) {
+        val path = cmd.command.pathFile ?: return
+        val value = cmd.params1 ?: return
+        logDebug(TAG, "path = $path, value = $value")
+        val restore = cmd.restoreTag.ifEmpty { defaultRestore(cmd.command) }
+        AxSceneBoostSession(
+                this,
+                sessionType,
+                handle,
+                cmd,
+                FileWrite(this, path, resolve(value)),
+                FileWrite(this, path, resolve(restore)),
+            )
+            .execute()
+    }
+
+    private fun writePidNode(
+        handle: Int,
+        cmd: AxSceneTable.ScenarioCommand,
+        sessionType: Int,
+        pid: Int,
+        restoreFile: File,
+    ) {
+        val path = cmd.command.pathFile ?: return
+        logDebug(TAG, "path = $path, pid = $pid")
+        if (pid <= 0) return
+        AxSceneBoostSession(
+                this,
+                sessionType,
+                handle,
+                cmd,
+                FileWrite(this, path, pid.toString()),
+                FileWrite(this, restoreFile, pid.toString()),
+            )
+            .execute()
+    }
 
     private fun adjustCpuctlUclamp(
         handle: Int,
@@ -644,21 +621,9 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        val path = nodeCommandPath(cmd) ?: return
-        val uclamp = cmd.getParameter(PARAMS1_KEY) ?: return
-        logDebug(TAG, "path = $path, uclamp = $uclamp")
-        val restore =
-            cmd.restoreTag.ifEmpty {
-                AxPlatformConfig.getDefaultUclampRestoreValue(cmd.command?.id ?: return)
-            }
-        CpuctlBoostSession(
-                this,
-                handle,
-                cmd,
-                CpuctlUclamp(this, path, uclamp),
-                CpuctlUclamp(this, path, restore),
-            )
-            .execute()
+        writeNodeValue(handle, cmd, AxSceneBoostSession.TYPE_CPUCTL, {
+            AxPlatformConfig.getDefaultUclampRestoreValue(it)
+        })
     }
 
     private fun boostThreadScheduler(tid: Int) {
@@ -674,20 +639,33 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         Process.setThreadPriority(tid, priority)
     }
 
-    fun threadBoostInternal(tid: Int, boost: Boolean) {
+    private fun threadBoostAll(tids: IntArray, boost: Boolean) {
+        for (tid in tids) threadBoostInternal(tid, boost)
+    }
+
+    private fun threadBoostInternal(tid: Int, boost: Boolean) {
         logDebug(TAG, "threadboostinternal: tid = $tid, boost = $boost")
-        traceBegin("thread_boost:${boost}_tid:$tid")
-        try {
-            val threadPriority = Process.getThreadPriority(tid)
-            if (boost) {
-                boostThreadScheduler(tid)
-            } else {
-                restoreThreadScheduler(tid, threadPriority)
+        trace("thread_boost:${boost}_tid:$tid") {
+            try {
+                val threadPriority = Process.getThreadPriority(tid)
+                if (boost) {
+                    boostThreadScheduler(tid)
+                } else {
+                    restoreThreadScheduler(tid, threadPriority)
+                }
+            } catch (e: Exception) {
+                logDebug(TAG, "thread boost pid: $tid, boost: $boost failed!")
             }
-        } catch (e: Exception) {
-            logDebug(TAG, "thread boost pid: $tid, boost: $boost failed!")
         }
-        traceEnd()
+    }
+
+    internal inline fun <T> trace(name: String, block: () -> T): T {
+        traceBegin(name)
+        try {
+            return block()
+        } finally {
+            traceEnd()
+        }
     }
 
     fun traceBegin(traceName: String) {
@@ -695,15 +673,10 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
     }
 
     private fun getProcessPids(): HashMap<String, Int> {
-        val pids: IntArray? = Process.getPids(PROC_DIR, IntArray(MAX_PID_QUERY))
-        if (pids == null) return HashMap()
         val map = HashMap<String, Int>()
-        for (pid in pids) {
-            if (pid <= 0) break
+        for (pid in processPids()) {
             val cmdLine = AxPlatformConfig.getProcessCmdLine(pid)
-            if (cmdLine.isEmpty()) continue
-            val cmdParts = cmdLine.split(AxCommandExec.SLASH)
-            map[cmdParts[cmdParts.size - 1]] = pid
+            if (cmdLine.isNotEmpty()) map[cmdLine.substringAfterLast(AxCommandExec.SLASH)] = pid
         }
         return map
     }
@@ -714,33 +687,18 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
 
     private fun findThreadTid(pid: Int, match: (String) -> Boolean): Int {
         if (pid <= 0) return INVALID_TID
-        val tids =
-            Process.getPids(
-                "$PROC_DIR${AxCmdTable.PATH_SEP}$pid$TASK_DIR_SUFFIX",
-                IntArray(MAX_TASK_QUERY),
-            ) ?: return INVALID_TID
-        for (tid in tids) {
-            if (tid <= 0) break
-            if (match(AxPlatformConfig.getProcessComm(tid))) return tid
-        }
-        return INVALID_TID
+        return threadTids(pid).firstOrNull { match(AxPlatformConfig.getProcessComm(it)) }
+            ?: INVALID_TID
     }
 
     private fun getRenderThreadTidByPid(pid: Int): Int = findThreadTid(pid) { it == THREAD_RENDER }
 
     private fun getHwuiTaskTidsByPid(pid: Int): IntArray? {
         if (pid <= 0) return null
-        val tids =
-            Process.getPids(
-                "$PROC_DIR${AxCmdTable.PATH_SEP}$pid$TASK_DIR_SUFFIX",
-                IntArray(MAX_TASK_QUERY),
-            ) ?: return null
-        val hwuiTids = ArrayList<Int>()
-        for (tid in tids) {
-            if (tid <= 0) break
-            if (AxPlatformConfig.getProcessComm(tid).contains(THREAD_HWUI_PREFIX)) hwuiTids.add(tid)
-        }
-        return hwuiTids.takeIf { it.isNotEmpty() }?.toIntArray()
+        return threadTids(pid)
+            .filter { AxPlatformConfig.getProcessComm(it).contains(THREAD_HWUI_PREFIX) }
+            .takeIf { it.isNotEmpty() }
+            ?.toIntArray()
     }
 
     private fun adjustCpusetCpus(
@@ -750,85 +708,58 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        val path = nodeCommandPath(cmd) ?: return
-        val cpus = cmd.getParameter(PARAMS1_KEY) ?: return
-        logDebug(TAG, "path = $path, cpus = $cpus")
-        val restoreCpus =
-            cmd.restoreTag.ifEmpty {
-                mPlatformConfig.getRestoreCpusetCpus(cmd.command?.id ?: return)
-            }
-        CpusetBoostSession(
-                this,
-                handle,
-                cmd,
-                CpusetCpus(this, path, cpus),
-                CpusetCpus(this, path, restoreCpus),
-            )
-            .execute()
-    }
-
-    private fun restoreBackgroundCpus() {
-        FileUtils.stringToFile(
-            CPUSET_AX_FOREGROUND_CPUS,
-            mPlatformConfig.getOrDefault(
-                AxPlatformConfig.KEY_BACKGROUND,
-                AxCpuSets.CPUSET_UI,
-            ),
-        )
-        SystemProperties.set(
-            PROP_DEX2OAT_THREADS,
-            mPlatformConfig.getOrDefault(
-                AxPlatformConfig.KEY_DEX_RESTORE_THREADS,
-                AxCpuSets.dexRestoreThreads(),
-            ),
+        writeNodeValue(
+            handle,
+            cmd,
+            AxSceneBoostSession.TYPE_CPUSET,
+            { mPlatformConfig.getRestoreCpusetCpus(it) },
+            { AxCpuSets.resolve(it) },
         )
     }
 
-    private fun limitBackgroundCpus() {
-        FileUtils.stringToFile(
-            CPUSET_AX_FOREGROUND_CPUS,
-            mPlatformConfig.getOrDefault(
-                AxPlatformConfig.KEY_FOREGROUND_INPUT,
-                AxCpuSets.CPUSET_UI,
-            ),
-        )
-        FileUtils.stringToFile(
-            CPUSET_DEX2OAT_CPUS,
-            mPlatformConfig.getOrDefault(
-                AxPlatformConfig.KEY_DEX_INPUT,
-                AxCpuSets.CPUSET_UI,
-            ),
-        )
-        FileUtils.stringToFile(
-            CPUSET_BACKGROUND_CPUS,
-            mPlatformConfig.getOrDefault(
-                AxPlatformConfig.KEY_BACKGROUND_INPUT,
-                AxCpuSets.CPUSET_RESTRICTED_BG,
-            ),
-        )
-        SystemProperties.set(
-            PROP_DEX2OAT_THREADS,
-            mPlatformConfig.getOrDefault(
-                AxPlatformConfig.KEY_DEX_THREADS,
-                AxCpuSets.dexLimitThreads(),
-            ),
-        )
+    private fun writeCpusetCpus(path: String, configKey: String) {
+        val file = File(path)
+        if (!file.exists()) return
+        val resolved = AxCpuSets.resolve(mPlatformConfig.get(configKey))
+        try {
+            FileUtils.stringToFile(file, resolved)
+        } catch (e: IOException) {
+            logDebug(TAG, "writeCpusetCpus failed for $path -> $resolved: ${e.message}")
+        }
+    }
+
+    private fun writeBackgroundCpus(
+        foregroundKey: String,
+        dexKey: String,
+        backgroundKey: String,
+        threadsKey: String,
+    ) {
+        writeCpusetCpus(CPUSET_AX_FOREGROUND_CPUS, foregroundKey)
+        writeCpusetCpus(CPUSET_DEX2OAT_CPUS, dexKey)
+        writeCpusetCpus(CPUSET_BACKGROUND_CPUS, backgroundKey)
+        SystemProperties.set(PROP_DEX2OAT_THREADS, mPlatformConfig.get(threadsKey))
     }
 
     fun adjustBackgroundLimit(limit: Boolean) {
-        try {
-            if (!limit) {
-                restoreBackgroundCpus()
-                return
-            }
-            if (mBackgroundLoadLimit == BACKGROUND_LIMIT_DISABLED) {
-                Slog.d(TAG, "disable BackgroundLimit!")
-                return
-            }
-            limitBackgroundCpus()
-        } catch (e: IOException) {
-            logDebug(TAG, "adjust background limit failed! limit = $limit")
+        if (!limit) {
+            writeBackgroundCpus(
+                AxPlatformConfig.KEY_AXFG,
+                AxPlatformConfig.KEY_DEX,
+                AxPlatformConfig.KEY_BACKGROUND,
+                AxPlatformConfig.KEY_DEX_RESTORE_THREADS,
+            )
+            return
         }
+        if (mBackgroundLoadLimit == BACKGROUND_LIMIT_DISABLED) {
+            Slog.d(TAG, "disable BackgroundLimit!")
+            return
+        }
+        writeBackgroundCpus(
+            AxPlatformConfig.KEY_FOREGROUND_INPUT,
+            AxPlatformConfig.KEY_DEX_INPUT,
+            AxPlatformConfig.KEY_BACKGROUND_INPUT,
+            AxPlatformConfig.KEY_DEX_THREADS,
+        )
     }
 
     private fun adjustCpuctlShares(
@@ -838,19 +769,9 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        val path = nodeCommandPath(cmd) ?: return
-        val cpuShares = cmd.getParameter(PARAMS1_KEY) ?: return
-        logDebug(TAG, "path = $path, cpuShares = $cpuShares")
-        val restore =
-            cmd.restoreTag.ifEmpty { mPlatformConfig.getCpushares(cmd.command?.id ?: return) }
-        CpuctlBoostSession(
-                this,
-                handle,
-                cmd,
-                CpuctlCpuShares(this, path, cpuShares),
-                CpuctlCpuShares(this, path, restore),
-            )
-            .execute()
+        writeNodeValue(handle, cmd, AxSceneBoostSession.TYPE_CPUCTL, {
+            mPlatformConfig.getCpushares(it)
+        })
     }
 
     private fun initKswapdPids() {
@@ -865,38 +786,33 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        val path = nodeCommandPath(cmd) ?: return
-        logDebug(TAG, "path = $path, adjustPid = $adjustPid")
-        if (adjustPid <= AxDragoniteConstants.INVALID_PID) return
-        val procs =
-            AxPlatformConfig.getCpusetProcs(cmd.restoreTag) ?: File(CPUSET_CGROUP_PROCS_PATH)
-        CpusetBoostSession(
-                this,
-                handle,
-                cmd,
-                CpusetProc(this, path, adjustPid),
-                CpusetProc(this, procs, adjustPid),
-            )
-            .execute()
+        writePidNode(
+            handle,
+            cmd,
+            AxSceneBoostSession.TYPE_CPUSET,
+            targetPid(cmd, adjustPid, packageName),
+            AxPlatformConfig.getCpusetProcs(cmd.restoreTag) ?: File(CPUSET_CGROUP_PROCS_PATH),
+        )
     }
 
-    private fun kswapdBindCoreControll(
+    private fun kswapdBindCoreControl(
         handle: Int,
         adjustPid: Int,
         packageName: String?,
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        val bindCoreStr = cmd.getParameter(PARAMS1_KEY)
+        val bindCoreStr = cmd.params1
         val bindcores = AxCpuSets.resolveCores(bindCoreStr) ?: mKswapdAffinityBoost
         val cores = bindcores?.contentToString()
         logDebug(TAG, "kswapdBind: $bindCoreStr -> $cores")
-        KswapdBoostSession(
+        AxSceneBoostSession(
                 this,
+                AxSceneBoostSession.TYPE_KSWAPD,
                 handle,
                 cmd,
-                KswapdAffinityControlRunnable(this, bindcores),
-                KswapdAffinityControlRunnable(this, mDefaultKswapdAffinity),
+                Runnable { adjustKswapdAffinityInternal(bindcores) },
+                Runnable { adjustKswapdAffinityInternal(mDefaultKswapdAffinity) },
             )
             .execute()
     }
@@ -908,21 +824,13 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        val path = nodeCommandPath(cmd) ?: return
-        val tidParam = AxPlatformConfig.paramsFromUser(params, cmd.command?.id ?: return)
-        val targetTid = tidParam?.toIntOrNull() ?: adjustTid
-        logDebug(TAG, "path = $path, adjustTid = $targetTid")
-        if (targetTid == INVALID_TID) return
-        val cpusetTaskPath =
-            AxPlatformConfig.getCpusetTasks(cmd.restoreTag) ?: File(CPUSET_TASKS_PATH)
-        CpusetTaskBoostSession(
-                this,
-                handle,
-                cmd,
-                CpusetProc(this, path, targetTid),
-                CpusetProc(this, cpusetTaskPath, targetTid),
-            )
-            .execute()
+        writePidNode(
+            handle,
+            cmd,
+            AxSceneBoostSession.TYPE_CPUSET_TASK,
+            AxPlatformConfig.paramsFromUser(params, cmd.command)?.toIntOrNull() ?: adjustTid,
+            AxPlatformConfig.getCpusetTasks(cmd.restoreTag) ?: File(CPUSET_TASKS_PATH),
+        )
     }
 
     private fun adjustCpuctlProcs(
@@ -932,26 +840,20 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         cmd: AxSceneTable.ScenarioCommand,
         params: String?,
     ) {
-        val path = nodeCommandPath(cmd) ?: return
-        logDebug(TAG, "path = $path, adjustPid = $adjustPid")
-        if (adjustPid <= AxDragoniteConstants.INVALID_PID) return
-        val fileV2 =
-            AxPlatformConfig.getCpuctlProcs(cmd.restoreTag) ?: File(CPUCTL_CGROUP_PROCS_PATH)
-        CpuctlBoostSession(
-                this,
-                handle,
-                cmd,
-                CpuctlProcs(this, path, adjustPid),
-                CpuctlProcs(this, fileV2, adjustPid),
-            )
-            .execute()
+        writePidNode(
+            handle,
+            cmd,
+            AxSceneBoostSession.TYPE_CPUCTL,
+            targetPid(cmd, adjustPid, packageName),
+            AxPlatformConfig.getCpuctlProcs(cmd.restoreTag) ?: File(CPUCTL_CGROUP_PROCS_PATH),
+        )
     }
 
     fun adjustKswapdAffinity(boost: Boolean) {
         adjustKswapdAffinityInternal(if (boost) mKswapdAffinityBoost else mDefaultKswapdAffinity)
     }
 
-    fun adjustKswapdAffinityInternal(affinity: IntArray?) {
+    private fun adjustKswapdAffinityInternal(affinity: IntArray?) {
         val targetAffinity = affinity ?: mDefaultKswapdAffinity ?: return
         val kswapdPids = mKswapdPids
         if (targetAffinity.isEmpty() || kswapdPids == null || kswapdPids.isEmpty()) return
@@ -987,13 +889,16 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         params: String?,
     ) {
         logDebug(TAG, "animationBoost")
-        val renderThread = getRenderThreadTidByPid(adjustPid)
-        AnimationBoostSession(
+        val pid = targetPid(cmd, adjustPid, packageName)
+        if (pid <= 0) return
+        val renderThread = getRenderThreadTidByPid(pid)
+        AxSceneBoostSession(
                 this,
+                AxSceneBoostSession.TYPE_ANIMATION,
                 handle,
                 cmd,
-                AnimationBoost(this, adjustPid, renderThread, BOOST_MODE_ON),
-                AnimationBoost(this, adjustPid, renderThread, BOOST_MODE_OFF),
+                Runnable { animationBoostInternal(pid, renderThread, BOOST_MODE_ON) },
+                Runnable { animationBoostInternal(pid, renderThread, BOOST_MODE_OFF) },
             )
             .execute()
     }
@@ -1007,43 +912,48 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         restoreThreadScheduler(tid, priority)
     }
 
-    fun animationBoostInternal(pid: Int, renderTid: Int, boost: Boolean) {
+    private fun animationBoostInternal(pid: Int, renderTid: Int, boost: Boolean) {
         logDebug(TAG, "animationboost: pid = $pid, renderTid = $renderTid, boost = $boost")
-        traceBegin("animamtionBoost_boost:${boost}_pid:${pid}_renderTid:$renderTid")
-        try {
-            val hwuiTaskTidsByPid = getHwuiTaskTidsByPid(pid)
-            if (boost) {
-                boostAnimationThread(pid)
-                boostAnimationThread(renderTid)
-                hwuiTaskTidsByPid?.forEach(::boostAnimationThread)
-            } else {
-                if (pid > 0) {
-                    restoreThreadScheduler(pid, RESTORE_THREAD_PRIORITY)
+        trace("animationBoost_boost:${boost}_pid:${pid}_renderTid:$renderTid") {
+            try {
+                val hwuiTaskTidsByPid = getHwuiTaskTidsByPid(pid)
+                if (boost) {
+                    boostAnimationThread(pid)
+                    boostAnimationThread(renderTid)
+                    hwuiTaskTidsByPid?.forEach(::boostAnimationThread)
+                } else {
+                    if (pid > 0) {
+                        restoreThreadScheduler(pid, RESTORE_THREAD_PRIORITY)
+                    }
+                    restoreAnimationThread(renderTid, RESTORE_THREAD_PRIORITY)
+                    hwuiTaskTidsByPid?.forEach {
+                        restoreAnimationThread(it, RESTORE_HWUI_THREAD_PRIORITY)
+                    }
                 }
-                restoreAnimationThread(renderTid, RESTORE_THREAD_PRIORITY)
-                hwuiTaskTidsByPid?.forEach {
-                    restoreAnimationThread(it, RESTORE_HWUI_THREAD_PRIORITY)
-                }
+            } catch (unused: Exception) {
+                logDebug(
+                    TAG,
+                    "animation boost pid: $pid, renderTid: $renderTid, boost: $boost failed!",
+                )
             }
-        } catch (unused: Exception) {
-            logDebug(
-                TAG,
-                "animation boost pid: $pid, rendterTid: $renderTid, boost: $boost failed!",
-            )
         }
-        traceEnd()
     }
 
     private fun activateScene(handle: Int, sceneId: Int, bundle: Bundle?, duration: Int) {
         Slog.d(TAG, "acquire handle $handle")
-        restoreHandle(currentActiveHandle)
-        currentActiveHandle = handle
-        dispatchScene(sceneId, bundle)
+        val sceneBundle =
+            bundle?.deepCopy()?.apply { putInt(AxDragoniteConstants.KEY_HANDLE, handle) }
         if (duration > 0) {
-            mDragoniteHandler.sendEmptyMessageDelayed(
-                handle + HANDLE_MESSAGE_OFFSET,
-                duration.toLong(),
-            )
+            scheduleTimeout(handle, duration)
+        }
+        mManagerHandler.post {
+            if (!hasBoostRecord(handle)) return@post
+            val prevHandle = currentActiveHandle
+            if (prevHandle != handle) {
+                restoreHandle(prevHandle)
+            }
+            currentActiveHandle = handle
+            dispatchSceneCommands(sceneId, sceneBundle)
         }
     }
 
@@ -1053,52 +963,67 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         mDragoniteHandler.sendEmptyMessageDelayed(messageId, duration.toLong())
     }
 
-    override fun sceneBoostAcquire(sceneId: Int, bundle: Bundle?): Int {
-        traceBegin("sceneBoostAquire")
+    override fun sceneBoostAcquire(sceneId: Int, bundle: Bundle?): Int =
+        trace("sceneBoostAcquire") { acquireScene(sceneId, bundle) }
+
+    private fun acquireScene(sceneId: Int, bundle: Bundle?): Int {
         if (AxSceneTable.getScenario(sceneId) == null) {
             Slog.d(TAG, "Scene id: $sceneId is not exist!")
             return AxDragoniteConstants.INVALID_HANDLE
         }
-        val actualBundle = bundle ?: Bundle()
+        val actualBundle = bundle?.deepCopy() ?: Bundle()
         var handle =
-            actualBundle.getInt(AxDragoniteConstants.KEY_HANDLE, AxDragoniteConstants.INVALID_HANDLE)
-        var duration =
-            actualBundle.getInt(AxDragoniteConstants.KEY_DURATION, MISSING_DURATION)
+            actualBundle.getInt(
+                AxDragoniteConstants.KEY_HANDLE,
+                AxDragoniteConstants.INVALID_HANDLE,
+            )
+        var duration = actualBundle.getInt(AxDragoniteConstants.KEY_DURATION, MISSING_DURATION)
         if (duration <= 0) {
-            duration = when (sceneId) {
-                AxDragoniteConstants.SCENE_ROTATION -> AxDragoniteConstants.DURATION_ROTATION_MS
-                AxDragoniteConstants.SCENE_APP_START -> AxDragoniteConstants.DURATION_APP_LAUNCH_MS
-                AxDragoniteConstants.SCENE_FLING -> AxDragoniteConstants.DURATION_FLING_MS
-                else -> MISSING_DURATION
-            }
+            duration =
+                when (sceneId) {
+                    AxDragoniteConstants.SCENE_APP_START ->
+                        AxDragoniteConstants.DURATION_APP_LAUNCH_MS
+                    AxDragoniteConstants.SCENE_FLING -> AxDragoniteConstants.DURATION_FLING_MS
+                    else -> MISSING_DURATION
+                }
             if (duration > 0) {
                 actualBundle.putInt(AxDragoniteConstants.KEY_DURATION, duration)
             }
         }
-        if (
-            handle <= AxDragoniteConstants.INVALID_HANDLE ||
-                !mSessionRecords.isHandleAllocated(handle)
-        ) {
+        val existingRecord =
+            if (handle > AxDragoniteConstants.INVALID_HANDLE) {
+                mSessionRecords.getRecord(handle)
+            } else {
+                null
+            }
+        if (existingRecord == null || existingRecord.sceneId != sceneId) {
             handle = mSessionRecords.acquireRecord(sceneId, actualBundle)
             if (handle == AxDragoniteConstants.INVALID_HANDLE) {
-                traceEnd()
                 return handle
             }
             activateScene(handle, sceneId, actualBundle, duration)
-            traceEnd()
             return handle
         }
         Slog.d(TAG, "update handle $handle")
+        actualBundle.putInt(AxDragoniteConstants.KEY_HANDLE, handle)
         mSessionRecords.bringToFront(handle)
-        restoreHandle(currentActiveHandle)
-        currentActiveHandle = handle
-        mSessionRecords.getRecord(handle)?.clearTasks()
         mSessionRecords.getRecord(handle)?.updateBundle(actualBundle)
-        dispatchScene(sceneId, actualBundle)
         if (duration > 0) {
             scheduleTimeout(handle, duration)
         }
-        traceEnd()
+        val sceneBundle = actualBundle.deepCopy()
+        mManagerHandler.post {
+            val record = mSessionRecords.getRecord(handle) ?: return@post
+            val prevHandle = currentActiveHandle
+            if (prevHandle != handle || !record.hasActiveTasks()) {
+                if (prevHandle != handle) {
+                    restoreHandle(prevHandle)
+                }
+                currentActiveHandle = handle
+                record.restoreAll()
+                dispatchSceneCommands(sceneId, sceneBundle)
+            }
+        }
         return handle
     }
 
@@ -1110,7 +1035,7 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         Slog.d(TAG, "release $handle")
         if (
             handle <= AxDragoniteConstants.INVALID_HANDLE ||
-                !mSessionRecords.isHandleAllocated(handle)
+                !hasBoostRecord(handle)
         ) {
             Slog.d(TAG, "invalid handle, ignore!")
             return
@@ -1121,14 +1046,30 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
 
     override fun inputBoost() {
         if (mGameModeEnabled) return
-        UiThread.getHandler().removeCallbacks(mInputBoostResetRunnable)
+        mDragoniteHandler.removeCallbacks(mInputBoostResetRunnable)
         if (mLimitBoostDisabled) {
-            adjustBackgroundLimit(true)
-            adjustKswapdAffinity(true)
             mLimitBoostDisabled = false
+            mDragoniteHandler.post {
+                adjustBackgroundLimit(true)
+                adjustKswapdAffinity(true)
+            }
         }
-        UiThread.getHandler()
-            .postDelayed(mInputBoostResetRunnable, mPlatformConfig.getDurationInput().toLong())
+        mDragoniteHandler.postDelayed(
+            mInputBoostResetRunnable,
+            AxPlatformConfig.DURATION_INPUT_MS,
+        )
+    }
+
+    private fun targetPid(
+        cmd: AxSceneTable.ScenarioCommand,
+        adjustPid: Int,
+        packageName: String?,
+    ): Int {
+        val targetProc = cmd.targetProcess
+        if (targetProc.isNullOrEmpty() || (adjustPid > 0 && targetProc == packageName)) {
+            return adjustPid
+        }
+        return getPidByProcessName(targetProc)
     }
 
     fun getPidByProcessName(processName: String?): Int {
@@ -1145,10 +1086,7 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
                 }
                 processPidCache.remove(processName)
             }
-            traceBegin("getPidByProcessName")
-            val pidsMap = getProcessPids()
-            val rawPid = pidsMap[processName]
-            traceEnd()
+            val rawPid = trace("getPidByProcessName") { getProcessPids()[processName] }
             if (rawPid != null && rawPid > 0) {
                 processPidCache[processName] = rawPid
                 logDebug(TAG, "process pid is $rawPid")
@@ -1169,11 +1107,13 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         restoreHandle(handle)
         mSessionRecords.releaseRecord(handle)
         if (handle != currentActiveHandle) return
-        currentActiveHandle = mSessionRecords.lastActiveHandle
-        if (currentActiveHandle == AxDragoniteConstants.INVALID_HANDLE) return
-        val activeRecord = mSessionRecords.lastActiveRecord ?: return
-        activeRecord.rebindHandle(currentActiveHandle)
-        dispatchScene(activeRecord.sceneId, activeRecord.getBundle())
+        val activeRecord = mSessionRecords.lastActiveRecord
+        if (activeRecord == null) {
+            currentActiveHandle = AxDragoniteConstants.INVALID_HANDLE
+            return
+        }
+        currentActiveHandle = activeRecord.handle
+        dispatchSceneCommands(activeRecord.sceneId, activeRecord.getBundle())
     }
 
     private fun parseSfAffinity(configuredAffinity: String?): Int {
@@ -1220,14 +1160,16 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
             AxDragoniteConstants.DURATION_APP_LAUNCH_WARM_MS
         }
         bundle.putInt(AxDragoniteConstants.KEY_DURATION, duration)
-        benchSceneId(pkg, component)?.let { sceneBoostAcquire(it, bundle) }
+        benchSceneId(pkg, component)?.let { sceneBoostAcquire(it, bundle.deepCopy()) }
         sceneBoostAcquire(AxDragoniteConstants.SCENE_APP_START, bundle)
     }
 
     override fun onSystemFling(duration: Int) {
-        val bundle = Bundle()
-        bundle.putInt(AxDragoniteConstants.KEY_DURATION, max(duration, 0))
-        sceneBoostAcquire(AxDragoniteConstants.SCENE_FLING_LEVEL_1, bundle)
+        val holdMs = if (duration > 0) duration else AxDragoniteConstants.DURATION_FLING_MS
+        val resource = PlatformResource(this, AxSceneTable.NAME_FLING)
+        mDragoniteHandler.post(resource)
+        mDragoniteHandler.postDelayed(resource.release, holdMs.toLong())
+        mManagerHandler.post { mBackgroundLoadLimit = BACKGROUND_LIMIT_ENABLED }
     }
 
     override fun updateGameModeBoost(enabled: Boolean) {
@@ -1240,6 +1182,10 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
                 mGameModeHandle = AxDragoniteConstants.INVALID_HANDLE
             }
         }
+    }
+
+    override fun setProcessList(processList: ProcessList) {
+        mProcessList = processList
     }
 
     override fun adjustCpusetCpus(group: String, cpus: String?, durationMs: Long) {
@@ -1268,7 +1214,7 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
         }
         mSessionRecords.resetAll()
         currentActiveHandle = AxDragoniteConstants.INVALID_HANDLE
-        sfBindControllInternal(false)
+        sfBindControlInternal(false)
         adjustBackgroundLimit(false)
         adjustKswapdAffinity(false)
         mLimitBoostDisabled = true
@@ -1332,9 +1278,9 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
     }
 
     private fun dumpHandles(pw: PrintWriter) {
-        val allocatedHandles = mSessionRecords.getAllocatedHandles()
         val availableCount = mSessionRecords.getAvailableHandlesCount()
         val activeRecords = mSessionRecords.getActiveRecords()
+        val allocatedHandles = activeRecords.map { it.handle }
         val now = SystemClock.elapsedRealtime()
 
         pw.println("-------------------------------------------------------------------------------")
@@ -1368,7 +1314,7 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
             val scenario = AxSceneTable.getScenario(session.sceneId)
             val scenarioName = scenario?.scenarioName ?: "UNKNOWN"
             val ageMs = now - session.createTime
-            val processDead = isSessionDead(session)
+            val processDead = isSessionDead(session, resolveMissingPid = false)
 
             if (processDead) deadProcessCount++
 
@@ -1388,7 +1334,7 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
             pw.println("    Attached Tasks (${tasks.size}):")
             for (task in tasks) {
                 val cmd = task.cmd
-                pw.println("      - [Type ${task.sessionType}] cmd: ${cmd?.command?.name} (id: ${cmd?.command?.id}), hold: ${cmd?.holdTime}ms, delay: ${cmd?.delayTime}ms")
+                pw.println("      - [Type ${task.sessionType}] cmd: ${cmd.command.name} (id: ${cmd.command.id}), hold: ${cmd.holdTime}ms, delay: ${cmd.delayTime}ms")
             }
         }
 
@@ -1410,7 +1356,7 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
             pw.println("Scene ID: ${scenario.scenarioId} -> \"${scenario.scenarioName}\" (${scenario.commandList.size} commands)")
             for (cmd in scenario.commandList) {
                 val command = cmd.command
-                pw.println("  Command: ${command?.name} (id=${command?.id}), holdTime=${cmd.holdTime}ms, delayTime=${cmd.delayTime}ms, process=${cmd.getProcess() ?: "any"}")
+                pw.println("  Command: ${command.name} (id=${command.id}), holdTime=${cmd.holdTime}ms, delayTime=${cmd.delayTime}ms, process=${cmd.targetProcess ?: "any"}")
             }
         }
     }
@@ -1435,7 +1381,7 @@ class AxDragoniteImpl(context: Context? = null) : IAxDragonite {
             pw.println("Error: invalid handle format '$handleStr'. Must be an integer.")
             return
         }
-        if (!mSessionRecords.isHandleAllocated(handle)) {
+        if (!hasBoostRecord(handle)) {
             pw.println("Error: handle $handle is not currently allocated.")
             return
         }

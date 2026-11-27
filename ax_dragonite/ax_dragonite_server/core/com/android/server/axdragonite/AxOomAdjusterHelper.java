@@ -28,6 +28,7 @@ import java.util.Set;
 public final class AxOomAdjusterHelper {
     private static final String AXION_PREFIX = "com.axion.";
     private static final String SYSTEMUI_PROCESS_NAME = "com.android.systemui";
+    private static final String LAUNCHER_PROCESS_NAME = "com.android.launcher3";
     private static final int SCHED_GROUP_TOP_APP = 3;
 
     private static final Set<String> APP_WHITELIST = Set.of(
@@ -53,20 +54,28 @@ public final class AxOomAdjusterHelper {
     }
 
     public static int getRestrictedProcessGroup(ProcessRecordInternal app) {
-        if (isRestrictedNeedSelfControll(app)) {
+        if (isRestrictedNeedSelfControl(app)) {
             return THREAD_GROUP_AX_FOREGROUND;
         }
         return THREAD_GROUP_RESTRICTED;
     }
 
+    public static int getProcessGroup(String processName, int group) {
+        if (SYSTEMUI_PROCESS_NAME.equals(processName)
+                || LAUNCHER_PROCESS_NAME.equals(processName)) {
+            return THREAD_GROUP_RESTRICTED;
+        }
+        return group;
+    }
+
     public static int getDefaultProcessGroup(int oldSchedGroup, ProcessRecordInternal app) {
-        if (isForegroundNeedSelfControll(oldSchedGroup, app)) {
+        if (isForegroundNeedSelfControl(oldSchedGroup, app)) {
             return THREAD_GROUP_AX_FOREGROUND;
         }
         return THREAD_GROUP_DEFAULT;
     }
 
-    public static boolean isRestrictedNeedSelfControll(ProcessRecordInternal app) {
+    public static boolean isRestrictedNeedSelfControl(ProcessRecordInternal app) {
         if (app == null) {
             return false;
         }
@@ -76,7 +85,7 @@ public final class AxOomAdjusterHelper {
         return !isHostingTopApp(app);
     }
 
-    public static boolean isForegroundNeedSelfControll(int oldScheduleGroup, ProcessRecordInternal app) {
+    public static boolean isForegroundNeedSelfControl(int oldScheduleGroup, ProcessRecordInternal app) {
         if (app == null) {
             return false;
         }
